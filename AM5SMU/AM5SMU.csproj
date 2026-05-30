@@ -27,7 +27,7 @@
 
     <FileVersion>0.0.0.0</FileVersion> 
     <AssemblyVersion>1.0.0.0</AssemblyVersion>  <!-- .NET-Assembly-Version -->
-    <InformationalVersion>1.1.7</InformationalVersion>
+    <InformationalVersion>1.1.8</InformationalVersion>
 </PropertyGroup>
 
 
@@ -35,7 +35,7 @@
 
 
   <ItemGroup>
-    <PackageReference Include="SharpCompress" Version="0.41.0" />
+    <PackageReference Include="SharpCompress" Version="0.43.0" />
   </ItemGroup>
 
 

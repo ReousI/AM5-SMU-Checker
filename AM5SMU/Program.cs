@@ -1,14 +1,28 @@
-﻿using SharpCompress.Compressors.LZMA;
-using System.IO.Compression;
-using System.Text;
+﻿using System.Text;
 using System.Text.RegularExpressions;
 using System.Globalization;
+using System.Security.Cryptography;
+
+using SharpCompress.Archives;
+using SharpCompress.Compressors.LZMA;
+
+
+
 
 
 namespace AM5SMU
 {
     class Program
     {
+
+        class SmuResult
+        {
+            public string Family { get; set; } = "";
+            public string Version { get; set; } = "";
+            public int Length { get; set; }
+            public int Offset { get; set; }
+        }
+
         static readonly string[] zipFileBlacklist =
         {
             "/",
@@ -20,7 +34,7 @@ namespace AM5SMU
 
         static void Main(string[] args)
         {
-            Console.Title = "AM5 SMU Checker v1.17";
+            Console.Title = "AM5 SMU Checker v1.18";
 
             Directory.SetCurrentDirectory(AppDomain.CurrentDomain.BaseDirectory);
 
@@ -31,6 +45,11 @@ namespace AM5SMU
 
             foreach (var arg in args)
             {
+                bool isArchive =
+                    arg.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                    arg.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ||
+                    arg.EndsWith(".rar", StringComparison.OrdinalIgnoreCase);
+
                 if (!File.Exists(arg))
                 {
                     continue;
@@ -54,27 +73,48 @@ namespace AM5SMU
                 string? biosName = null;
                 byte[]? biosBytes = null;
 
-                if (arg.EndsWith(".zip"))
+                bool useSha256 = false;
+                bool useChecksum16 = false;
+                string? archiveChecksum = null;
+                string? biosChecksum = null;
+
+
+                string ext = Path.GetExtension(arg).ToLowerInvariant();
+
+                if (ext == ".zip" || ext == ".7z" || ext == ".rar")
                 {
-                    using (var zipArchive = ZipFile.OpenRead(arg))
+                    using var archive = ArchiveFactory.Open(arg);
+
+                    var entry = archive.Entries
+                        .Where(e => !e.IsDirectory)
+                        .Where(e => !string.IsNullOrEmpty(e.Key))
+                        .Where(e => !zipFileBlacklist.Any(x =>
+                            e.Key?.EndsWith(x, StringComparison.OrdinalIgnoreCase) == true))
+                        .OrderByDescending(e => e.Size)
+                        .FirstOrDefault();
+
+                    if (entry != null)
                     {
-                        foreach (var zipEntry in zipArchive.Entries)
+                        biosName = Path.GetFileName(entry.Key);
+                        using var entryStream = entry.OpenEntryStream();
+
+                        biosBytes = new byte[entry.Size];
+
+                        int totalRead = 0;
+
+                        while (totalRead < biosBytes.Length)
                         {
-                            if (string.IsNullOrEmpty(zipEntry.Name) ||
-                                zipFileBlacklist.Any(x => zipEntry.Name.EndsWith(x, StringComparison.OrdinalIgnoreCase)))
-                                continue;
+                            int read = entryStream.Read(
+                                biosBytes,
+                                totalRead,
+                                biosBytes.Length - totalRead);
 
-                            biosName = zipEntry.Name;
-
-                            using (var byteStream = zipEntry.Open())
-                            using (var memStream = new MemoryStream())
-                            {
-                                byteStream.CopyTo(memStream);
-                                biosBytes = memStream.ToArray();
-                            }
-                            break;
+                            if (read <= 0)
+                                break;
+                            totalRead += read;
                         }
                     }
+
 
                     if (biosName is null || biosBytes is null)
                     {
@@ -86,59 +126,106 @@ namespace AM5SMU
                 {
                     biosName = Path.GetFileName(arg);
                     biosBytes = File.ReadAllBytes(arg);
+                }
 
 
-                    // Agesa, Name, Version, ... ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-                    try
+
+                // ##########################   Agesa, Name, Version    ###################################################### 
+                CombinedResult? both = null;
+                try
+                {
+                    both = AgesaLzmaScanner.TryFindAgesaAndAmiInLzma(biosBytes);
+                    if (both != null)
                     {
-                        var both = AgesaLzmaScanner.TryFindAgesaAndAmiInLzma(biosBytes);
-                        if (both != null)
+                        string oem = (both.NameWords != null && both.NameWords.Length > 0) ? both.NameWords[0] : string.Empty;
                         {
+                            bool isGigabyte = oem.Contains("Gigabyte", StringComparison.OrdinalIgnoreCase);
+                            bool isShaBoard = oem.Contains("ASRock", StringComparison.OrdinalIgnoreCase) ||
+                                              oem.Contains("ASUSTeK", StringComparison.OrdinalIgnoreCase) ||
+                                              oem.Contains("Micro-Star", StringComparison.OrdinalIgnoreCase) ||
+                                              oem.Contains("Sapphire", StringComparison.OrdinalIgnoreCase);
 
-                            string oem = (both.NameWords != null && both.NameWords.Length > 0) ? both.NameWords[0] : string.Empty;
-                            string board = (both.NameWords != null && both.NameWords.Length > 1) ? both.NameWords[1] : string.Empty;
-                            bool agesaFound = !string.IsNullOrEmpty(both.Agesa);
-                            string agesa = $"AGESA {both.Agesa}";
-                            int customWidth = 73;
-                            int padoem = Math.Max(0, (customWidth - oem.Length) / 2);
-                            int padBoard = Math.Max(0, (customWidth - board.Length) / 2);
-                            int padAgesa = Math.Max(0, (customWidth - agesa.Length) / 2);
-                            Log(new string(' ', padoem) + oem);
-                            Log(new string(' ', padBoard) + board, ConsoleColor.DarkYellow);
-                            if (agesaFound)
-                            {
-                                Log(new string(' ', padAgesa) + agesa, ConsoleColor.White);
-                            }
+                            useSha256 = isArchive && isShaBoard;
+                            useChecksum16 = !isArchive && isGigabyte;
 
-                            Log("───────────────────────────────────────────────────────────────────────────", ConsoleColor.DarkGray);
-                            Console.ResetColor();
-
-                            string buildDate = ReformatAmiDateToDMY(both.AmiLastWord2);
-                            if (!string.IsNullOrEmpty(buildDate) && buildDate.Contains("2012"))
+                            if (useSha256)
                             {
-                                buildDate = "N/A";
-                            }
-                            if (!string.IsNullOrEmpty(both.AmiLastWord1))
-                            {
-                                if (both.NameWords != null && both.NameWords.Length > 0)
+                                using (var fs = File.OpenRead(arg))
+                                using (var sha = SHA256.Create())
                                 {
-                                    var firstName = both.NameWords[0];
-                                    if (firstName.IndexOf("ASRock", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                        firstName.IndexOf("NZXT", StringComparison.OrdinalIgnoreCase) >= 0)
-                                    {
-                                        var ver = ExtractVersionFromFileName(biosName);
-                                        both.AmiLastWord1 = !string.IsNullOrEmpty(ver) ? ver : "N/A";
-                                    }
+                                    archiveChecksum = Convert.ToHexString(sha.ComputeHash(fs));
+                                    biosChecksum = ComputeSHA256(biosBytes);
                                 }
-                                Log("        UEFI Version            Build Date              File Size", ConsoleColor.Gray);
-                                Log($"        {both.AmiLastWord1.PadRight(21)}   {buildDate.PadRight(21)}   {BytesToKB(biosBytes.Length).ToString("#,0", Punkt)} KB");
-                                Console.ResetColor();
+                            }
+                            else if (useChecksum16)
+                            {
+                                using (var fs = File.OpenRead(arg))
+                                {
+                                    archiveChecksum = ComputeChecksum16(fs).ToString("X4");
+                                    biosChecksum = ComputeChecksum16(biosBytes).ToString("X4");
+                                }
                             }
                         }
+
+
+                        string board = (both.NameWords != null && both.NameWords.Length > 1) ? both.NameWords[1] : string.Empty;
+                        bool agesaFound = !string.IsNullOrEmpty(both.Agesa);
+                        string agesa = $"AGESA {both.Agesa}";
+                        int customWidth = 75;
+                        int padoem = Math.Max(0, (customWidth - oem.Length) / 2);
+                        int padBoard = Math.Max(0, (customWidth - board.Length) / 2);
+                        int padAgesa = Math.Max(0, (customWidth - agesa.Length) / 2);
+                        Log(new string(' ', padoem) + oem);
+                        Log(new string(' ', padBoard) + board, ConsoleColor.DarkYellow);
+                        if (agesaFound)
+                        {
+                            Log(new string(' ', padAgesa) + agesa, ConsoleColor.White);
+                        }
+
+                        Log("───────────────────────────────────────────────────────────────────────────", ConsoleColor.DarkGray);
+                        Console.ResetColor();
+
+                        string buildDate = ReformatAmiDateToDMY(both.AmiLastWord2);
+                        if (!string.IsNullOrEmpty(buildDate) && buildDate.Contains("2012"))
+                        {
+                            buildDate = "N/A";
+                        }
+                        if (!string.IsNullOrEmpty(both.AmiLastWord1))
+                            {
+                            if (both.NameWords != null && both.NameWords.Length > 0)
+
+                            {
+                                var firstName = both.NameWords[0];
+                                if (firstName.IndexOf("ASRock", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    firstName.IndexOf("NZXT", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    var ver = ExtractVersionFromFileName(biosName);
+                                    both.AmiLastWord1 = !string.IsNullOrEmpty(ver) ? ver : "N/A";
+                                }
+                            }
+                            bool isAsus =
+                            oem.Contains("ASUSTeK", StringComparison.OrdinalIgnoreCase);
+
+                            if (isAsus && (!string.IsNullOrEmpty(both.MbecVersion) || !string.IsNullOrEmpty(both.LedVersion)))
+                            {
+                                //Log("   UEFI Version    EC Version    Build Date     LED EC FW     File Size", ConsoleColor.Gray);
+                                //Log($"  {CenterText(both.AmiLastWord1, 14)}   {both?.MbecVersion.PadRight(13)} {buildDate.PadRight(14)} {both?.LedVersion.PadRight(13)} {BytesToKB(biosBytes.Length).ToString("#,0", Punkt)} KB");
+                                Log("     Build Date    EC Version   UEFI Version    LED EC FW    File Size", ConsoleColor.Gray);
+                                Log($"     {buildDate.PadRight(13)} {both?.MbecVersion.PadRight(13)}{CenterText(both.AmiLastWord1, 12)} {both?.LedVersion.PadLeft(12)} {BytesToKB(biosBytes.Length).ToString("#,0", Punkt).PadLeft(9)} KB");
+                            }
+                            else
+                            { 
+                                //Log("        UEFI Version            Build Date              File Size", ConsoleColor.Gray);
+                                //Log($"        {both.AmiLastWord1.PadRight(21)}   {buildDate.PadRight(21)}   {BytesToKB(biosBytes.Length).ToString("#,0", Punkt)} KB");
+                                Log("        Build Date              UEFI Version             File Size", ConsoleColor.Gray);
+                                Log($"        {buildDate.PadRight(24)}{CenterText(both.AmiLastWord1, 12)} {BytesToKB(biosBytes.Length).ToString("#,0", Punkt).PadLeft(18)} KB");
+                            }
+                            Console.ResetColor();
+                        }
                     }
-                    catch
-                    { }
                 }
+                catch
+                { }
 
 
 
@@ -156,9 +243,9 @@ namespace AM5SMU
                         var span = biosBytes.AsSpan(smuOffset);
                         int smuLen = BitConverter.ToInt32(biosBytes, smuOffset - 0x94);
 
-                        string date = $"20{span[0x8C]:X2}.{span[0x8D]:X2}.{span[0x8E]:X2}"; // 20YY.MM.DD                
-                        string smuVer = $"{span[0x8F]:X2}.{span[0x90]:X2}.{span[0x91]:X2}"; // SMU-Version: AA.BB.CC
-                        string fw = "FW" + Encoding.ASCII.GetString(biosBytes, smuOffset + 0x93, 5); // "FW" + 5 ASCII-Zeichen ab 0x93
+                        string date = $"{span[0x8E]:X2}.{span[0x8D]:X2}.20{span[0x8C]:X2}";                
+                        string smuVer = $"{span[0x8F]:X2}.{span[0x90]:X2}.{span[0x91]:X2}"; 
+                        string fw = "FW" + Encoding.ASCII.GetString(biosBytes, smuOffset + 0x93, 5); 
 
                         Log($"        Chipset Info:   {smuVer} | {fw} | {date} | ({BytesToKB(smuLen):N0} KB)", ConsoleColor.Gray);
 
@@ -178,153 +265,167 @@ namespace AM5SMU
                 Console.ResetColor();
 
 
-                // Raphael1 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-                var Raphael = SearchPattern(biosBytes, "54 ? 00 00 00 00 00 00 00 ? ? ? ? 00 00 00 00 00 00 00 00 00 00 00 00 00 08 00 01 00", -0x62);
-                if (Raphael.Any())
+                var smuHits = SearchPattern(biosBytes, "24 50 53 31");
+                HashSet<int> printedOffsets = new();
+                List<SmuResult> results = new();
+
+                foreach (var hit in smuHits)
                 {
-                    foreach (var smuOffset in Raphael)
+                    int smuOffset = hit - 0x10;
+                    if (smuOffset < 0 || smuOffset + 0x80 >= biosBytes.Length)
+                        continue;
+                    if (!printedOffsets.Add(smuOffset))
+                        continue;
+
+                    byte cpuId = biosBytes[smuOffset + 0x62];
+                    string family = cpuId switch
                     {
-                        var smuLen = BitConverter.ToInt32(biosBytes, smuOffset + 0x6C);
-                        var smuVer = (biosBytes[smuOffset + 0x63] > 0 ? $"{biosBytes[smuOffset + 0x63]}." : "") + $"{biosBytes[smuOffset + 0x62]:00}.{biosBytes[smuOffset + 0x61]:00}.{biosBytes[smuOffset + 0x60]}";
+                        0x54 => "Raphael/X      7xx0 CPU",
+                        0x4C => "Phoenix/2      8xx0 APU",
+                        0x62 => "Granite Ridge  9xx0 CPU",
+                        0x65 => "Krackan/2    AI xxx APU",
+                        //0x00 => "Zen6     xxxx CPU",
+                        _ => string.Empty};
 
-                        Log($"   {(smuVer).PadRight(11)}   ({BytesToKB(smuLen).ToString("N0").PadLeft(3, ' ')} KB) " +
-                            $"  Raphael/X      7xx0 CPU   [{smuOffset.ToString("X").PadLeft(8, '0')}-{(smuOffset + smuLen).ToString("X").PadLeft(8, '0')}]", ConsoleColor.Green);
-                    }
-                }
-                else
-                {
-                    byte[] rpl1 = { 0x12, 0x60, 0x0A, 0x05, 0x80 };
-                    byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+                    if (string.IsNullOrEmpty(family))
+                        continue;
 
-                    byte[] rpl2 = { 0x13, 0x60, 0x0A, 0x05, 0x80 };
-                    byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
-
-                    if (ContainsSequenceMasked(biosBytes, rpl1, mask1) || ContainsSequenceMasked(biosBytes, rpl2, mask2))
-
+                    int smuLen = cpuId switch
                     {
-                        Log("   Found Raphael CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
-                    }
-                    else
-                    {
-                        Log("   Could't find any Raphael SMU or CPUID - CPU may not be supported", ConsoleColor.DarkGray);
-                    }
-                }
+                        0x65 => BitConverter.ToInt32(biosBytes, smuOffset + 0x14) + 0x800,
+                        _ => BitConverter.ToInt32(biosBytes, smuOffset + 0x6C)
+                    };
+                    if (smuLen < 50 * 1024)
+                        continue;
 
-                // Phoenix ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-                var Phoenix = SearchPattern(biosBytes, "01 00 00 00 02 00 00 00 00 00 04 00 ? ? ? 00 ? 10 01 81 00 00 00 00 ? ? 4C", -0x48);
-                if (Phoenix.Any())
-                {
-                    Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                    foreach (var smuOffset in Phoenix)
-                    {
-                        var smuLen = BitConverter.ToInt32(biosBytes, smuOffset + 0x6C);
-                        var smuVer = (biosBytes[smuOffset + 0x63] > 0 ? $"{biosBytes[smuOffset + 0x63]}." : "") + $"{biosBytes[smuOffset + 0x62]:00}.{biosBytes[smuOffset + 0x61]:00}.{biosBytes[smuOffset + 0x60]}";
+                    if (cpuId is 0x54 or 0x62 && biosBytes[smuOffset + 0x7C] != 0x08)
+                        continue;
+                    
+                    if ((biosBytes[smuOffset + 0x38], biosBytes[smuOffset + 0x39]) is not
+                        ((0xD6, 0x3D) or (0xB1, 0xFF)))
+                        continue;
+                    
 
-                        Log($"   {(smuVer).PadRight(11)}   ({BytesToKB(smuLen).ToString("N0").PadLeft(3, ' ')} KB) " +
-                            $"  Phoenix/2      8xx0 APU   [{smuOffset.ToString("X").PadLeft(8, '0')}-{(smuOffset + smuLen).ToString("X").PadLeft(8, '0')}]", ConsoleColor.Green);
-                    }
-                }
-                else
-                {
-                    byte[] phx1 = { 0x52, 0x70, 0x0A, 0x05, 0x80 };
-                    byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+                    string smuVer = (biosBytes[smuOffset + 0x63] > 0 ? $"{biosBytes[smuOffset + 0x63]}." : "") +
+                        $"{biosBytes[smuOffset + 0x62]:00}." +
+                        $"{biosBytes[smuOffset + 0x61]:00}." +
+                        $"{biosBytes[smuOffset + 0x60]}";
 
-                    byte[] phx2 = { 0x80, 0x70, 0x0A, 0x05, 0x80 };
-                    byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
-
-                    if (ContainsSequenceMasked(biosBytes, phx1, mask1) || ContainsSequenceMasked(biosBytes, phx2, mask2))
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Found Phoenix CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
-                    }
-                    else
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Could't find any Phoenix SMU or CPUID - APU may not be supported", ConsoleColor.DarkGray);
-                    }
+                    results.Add(new SmuResult {Family = family, Version = smuVer, Length = smuLen, Offset = smuOffset});
                 }
 
-                // Granite Ridge ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-                var Granite = SearchPattern(biosBytes, "62 ? 00 00 00 00 00 00 00 ? ? ? ? 00 00 00 00 00 00 00 00 00 00 00 00 00 08 00 01 00", -0x62);
-                if (Granite.Any())
-                {
-                    Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                    foreach (var smuOffset in Granite)
-                    {
-                        var smuLen = BitConverter.ToInt32(biosBytes, smuOffset + 0x6C);
-                        var smuVer = (biosBytes[smuOffset + 0x63] > 0 ? $"{biosBytes[smuOffset + 0x63]}." : "") + $"{biosBytes[smuOffset + 0x62]:00}.{biosBytes[smuOffset + 0x61]:00}.{biosBytes[smuOffset + 0x60]}";
+                string[] familyOrder = {"Raphael/X      7xx0 CPU",
+                                        "Phoenix/2      8xx0 APU",
+                                        "Granite Ridge  9xx0 CPU",
+                                        "Krackan/2    AI xxx APU"
+                                       };
 
-                        Log($"   {(smuVer).PadRight(11)}   ({BytesToKB(smuLen).ToString("N0").PadLeft(3, ' ')} KB) " +
-                            $"  Granite Ridge  9xx0 CPU   [{smuOffset.ToString("X").PadLeft(8, '0')}-{(smuOffset + smuLen).ToString("X").PadLeft(8, '0')}]", ConsoleColor.Green);
+                bool firstGroup = true;
+
+                foreach (var family in familyOrder)
+                {
+                    if (!firstGroup)
+                    {
+                        Log(
+                            "   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─",
+                            ConsoleColor.DarkGray);
+                    }
+
+                    firstGroup = false;
+
+                    var familyResults = results
+                        .Where(x => x.Family == family)
+                        .Take(2)
+                        .ToList();
+
+                    if (familyResults.Any())
+                    {
+                        foreach (var r in familyResults)
+                        {
+                            Log(
+                                $"   {r.Version.PadRight(11)}   " +
+                                $"({BytesToKB(r.Length).ToString("N0").PadLeft(3)} KB) " +
+                                $"  {r.Family}   " +
+                                $"[{r.Offset:X8}-{(r.Offset + r.Length):X8}]",
+                                ConsoleColor.Green);
+                        }
+                        continue;
+                    }
+                    if (family == "Raphael/X      7xx0 CPU")
+                    {
+                        byte[] rpl1 = { 0x12, 0x60, 0x0A, 0x05, 0x80 };
+                        byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        byte[] rpl2 = { 0x13, 0x60, 0x0A, 0x05, 0x80 };
+                        byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        if (ContainsSequenceMasked(biosBytes, rpl1, mask1) || ContainsSequenceMasked(biosBytes, rpl2, mask2))
+
+                        {
+                            Log("   Found Raphael CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
+                        }
+                        else
+                        {
+                            Log("   Could't find any Raphael SMU or CPUID - CPU may not be supported", ConsoleColor.DarkGray);
+                        }
+                    }
+                    else if (family == "Phoenix/2      8xx0 APU")
+                    {
+                        byte[] phx1 = { 0x52, 0x70, 0x0A, 0x05, 0x80 };
+                        byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        byte[] phx2 = { 0x80, 0x70, 0x0A, 0x05, 0x80 };
+                        byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        if (ContainsSequenceMasked(biosBytes, phx1, mask1) || ContainsSequenceMasked(biosBytes, phx2, mask2))
+                        {
+                            Log("   Found Phoenix CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
+                        }
+                        else
+                        {
+                            Log("   Could't find any Phoenix SMU or CPUID - APU may not be supported", ConsoleColor.DarkGray);
+                        }
+                    }
+                    else if (family == "Granite Ridge  9xx0 CPU")
+                    {
+                        byte[] gnr1 = { 0x40, 0x40, 0x0B, 0x15, 0x80 };
+                        byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        byte[] gnr2 = { 0x41, 0x40, 0x0B, 0x15, 0x80 };
+                        byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        if (ContainsSequenceMasked(biosBytes, gnr1, mask1) || ContainsSequenceMasked(biosBytes, gnr2, mask2))
+
+                        {
+                            Log("   Found Granite Ridge CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
+                        }
+                        else
+                        {
+                            Log("   Could't find any Granite Ridge SMU or CPUID - CPU may not be supported", ConsoleColor.DarkGray);
+                        }
+                    }
+                    else if (family == "Krackan/2    AI xxx APU")
+                    {
+                        byte[] krk1 = { 0x80, 0x60, 0x0B, 0x16, 0x80 };
+                        byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        byte[] krk2 = { 0x00, 0x60, 0x0B, 0x15, 0x80 };
+                        byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
+
+                        if (ContainsSequenceMasked(biosBytes, krk1, mask1) || ContainsSequenceMasked(biosBytes, krk2, mask2))
+                        {
+                            Log("   Found Krackan CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
+                        }
+                        else
+                        {
+                            Log("   Could't find any Krackan SMU or CPUID - APU may not be supported", ConsoleColor.DarkGray);
+                        }
                     }
                 }
-                else
-                {
-                    byte[] gnr1 = { 0x40, 0x40, 0x0B, 0x15, 0x80 };
-                    byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
 
-                    byte[] gnr2 = { 0x41, 0x40, 0x0B, 0x15, 0x80 };
-                    byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
 
-                    if (ContainsSequenceMasked(biosBytes, gnr1, mask1) || ContainsSequenceMasked(biosBytes, gnr2, mask2))
 
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Found Granite Ridge CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
-                    }
-                    else
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Could't find any Granite Ridge SMU or CPUID - CPU may not be supported", ConsoleColor.DarkGray);
-                    }
-                }
 
-                // Krackan ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-                const string pattern03 = "A9 01 00 00 00 02 00 00 00 00 00 03 00 ? ? ? 00 ? 10 02 82 00 00 00 00 ? ? ? ? 00 00";
-                const string pattern06 = "A9 01 00 00 00 02 00 00 00 00 00 06 00 ? ? ? 00 ? 10 02 82 00 00 00 00 ? ? ? ? 00 00";
-
-                var Z62 = SearchPattern(biosBytes, pattern03, -0x47)
-                            .Concat(SearchPattern(biosBytes, pattern06, -0x47))
-                            .Distinct()
-                            .OrderBy(o => o)
-                            .ToList();
-
-                if (Z62.Any())
-                {
-                    Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                    int foundCount = 0;
-                    foreach (var smuOffset in Z62)
-                    {
-                        var smuLen = BitConverter.ToInt32(biosBytes, smuOffset + 0x14) + 0x800;
-                        var smuVer = (biosBytes[smuOffset + 0x63] > 0 ? $"{biosBytes[smuOffset + 0x63]}." : "") + $"{biosBytes[smuOffset + 0x62]:00}.{biosBytes[smuOffset + 0x61]:00}.{biosBytes[smuOffset + 0x60]}";
-
-                        Log($"   {(smuVer).PadRight(11)}   ({BytesToKB(smuLen).ToString("N0").PadLeft(3, ' ')} KB) " +
-                            $"  Krackan/2      xxxx APU   [{smuOffset.ToString("X").PadLeft(8, '0')}-{(smuOffset + smuLen).ToString("X").PadLeft(8, '0')}]", ConsoleColor.Green);
-
-                        foundCount++;
-                        if (foundCount >= 2)
-                            break;
-                    }
-                }
-                else
-                {
-                    byte[] krk1 = { 0x80, 0x60, 0x0B, 0x16, 0x80 };
-                    byte[] mask1 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
-
-                    byte[] krk2 = { 0x00, 0x60, 0x0B, 0x15, 0x80 };
-                    byte[] mask2 = { 0xFF, 0xFF, 0xFF, 0x00, 0xFF };
-
-                    if (ContainsSequenceMasked(biosBytes, krk1, mask1) || ContainsSequenceMasked(biosBytes, krk2, mask2))
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Found Krackan CPUID but SMU detection failed\n   Program update may be necessary", ConsoleColor.DarkGray);
-                    }
-                    else
-                    {
-                        Log("   ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─", ConsoleColor.DarkGray);
-                        Log("   Could't find any Krackan SMU or CPUID - APU may not be supported", ConsoleColor.DarkGray);
-                    }
-                }
 
 
 
@@ -392,12 +493,24 @@ namespace AM5SMU
 
 
 
-
-
                 Console.Write(Environment.NewLine);
                 Console.BackgroundColor = ConsoleColor.DarkBlue;
                 Log("                 Credits to RaINi, Reous and PatrickSchur                  ", ConsoleColor.Black);
                 Console.ResetColor();
+
+
+                if (!string.IsNullOrEmpty(archiveChecksum) &&
+                    !string.IsNullOrEmpty(biosChecksum))
+                {
+                    if (useSha256)
+                    {
+                        Log($"  SHA256: {archiveChecksum}", ConsoleColor.DarkGray);
+                    }
+                    else if (useChecksum16)
+                    {
+                        Log($"                          UEFI Checksum : {biosChecksum}", ConsoleColor.DarkGray);
+                    }
+                }
             }
             //Log("", wait: true);
             Console.ReadLine();
@@ -407,13 +520,11 @@ namespace AM5SMU
         {
             return bytes / 1024d;
         }
-
         static readonly NumberFormatInfo Punkt = new NumberFormatInfo
         {
             NumberGroupSeparator = ".",
             NumberGroupSizes = new[] { 3 }
         };
-
         static void Log(string message, ConsoleColor color = ConsoleColor.White, bool newLine = true, bool wait = false)
         {
             Console.ForegroundColor = color;
@@ -425,7 +536,6 @@ namespace AM5SMU
                 Console.ReadLine();
             }
         }
-
         static int[] CreateMatchingsTable((byte, bool)[] patternTuple)
         {
             var skipTable = new int[256];
@@ -450,7 +560,6 @@ namespace AM5SMU
 
             return skipTable;
         }
-
         static List<int> SearchPattern(byte[] data, string pattern, int offset = 0x0)
         {
             if (!data.Any() || string.IsNullOrEmpty(pattern))
@@ -490,7 +599,6 @@ namespace AM5SMU
             }
             return adressList;
         }
-
         static string? ExtractVersionFromFileName(string fileName)
         {
             if (string.IsNullOrEmpty(fileName)) return null;
@@ -507,7 +615,6 @@ namespace AM5SMU
             if (matches.Count == 0) return null;
             return matches[matches.Count - 1].Value;
         }
-
 
         static string ReformatAmiDateToDMY(string input)
         {
@@ -589,7 +696,6 @@ namespace AM5SMU
             }
             return -1;
         }
-
         static int FindSequenceMasked(byte[] data, byte[] pattern, byte[] mask)
         {
             if (data == null || pattern == null || mask == null ||
@@ -609,7 +715,6 @@ namespace AM5SMU
             }
             return -1;
         }
-
         static bool MatchPrefixAt(byte[] data, int index, byte[] prefix)
         {
             if (data == null || prefix == null) return false;
@@ -622,7 +727,46 @@ namespace AM5SMU
             return true;
         }
 
+        static string ComputeSHA256(byte[] data)
+        {
+            using var sha256 = SHA256.Create();
+            return Convert.ToHexString(sha256.ComputeHash(data));
+        }
+        static ushort ComputeChecksum16(byte[] data)
+        {
+            uint sum = 0;
 
+            foreach (byte b in data)
+            {
+                sum += b;
+            }
+
+            return (ushort)(sum & 0xFFFF);
+        }
+        static ushort ComputeChecksum16(Stream stream)
+        {
+            uint sum = 0;
+
+            int b;
+
+            while ((b = stream.ReadByte()) != -1)
+            {
+                sum += (byte)b;
+            }
+
+            return (ushort)(sum & 0xFFFF);
+        }
+
+        static string CenterText(string text, int width)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length >= width)
+                return text;
+
+            int left = (width - text.Length) / 2;
+            int right = width - text.Length - left;
+
+            return new string(' ', left) + text + new string(' ', right);
+        }
 
 
 
@@ -631,7 +775,6 @@ namespace AM5SMU
             public string Result { get; }
             public FoundAndStopException(string result) : base(result) => Result = result;
         }
-
         internal sealed class ThrottledArraySegmentStream : Stream
         {
             private readonly byte[] _data;
@@ -688,21 +831,31 @@ namespace AM5SMU
             public override void SetLength(long value) => throw new NotSupportedException();
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
-
         internal sealed class CombinedResult
         {
             public string Agesa { get; set; } = string.Empty;
             public string AmiLastWord1 { get; set; } = string.Empty;
             public string AmiLastWord2 { get; set; } = string.Empty;
             public string[] NameWords { get; set; } = Array.Empty<string>();
+            public string MbecVersion { get; set; } = string.Empty;
+            public string LedVersion { get; set; } = string.Empty;
         }
-
         internal sealed class CombinedFinderSink : Stream
         {
             private static readonly byte[] PatAgesa = Encoding.ASCII.GetBytes("AGESA!V9");
             private static readonly byte[] PatAmi = { 0x00, 0x00, 0x01, 0x1B, 0x01, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x02, 0x00, 0x03 };
             private static readonly byte[] PatName = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x06, 0xFF, 0x00, 0x0A, 0x00 };
+            private static readonly byte[] PatMbec ={ 0x4D, 0x42, 0x45, 0x43};
+            private static readonly byte[] PatLED = { 0x41, 0x55, 0x4C, 0x41, 0x33};
 
+
+
+            // ---- MBEC ----
+            private int _mbMatch;
+            private bool _mbFound;
+            private byte[] _mbBuf = new byte[64];
+            private int _mbLen;
+            private bool _mbDone;
 
             public readonly CombinedResult Result = new CombinedResult();
 
@@ -724,6 +877,15 @@ namespace AM5SMU
             private byte[] _nmCur = new byte[64]; private int _nmCurLen;
             private System.Collections.Generic.List<string> _nmWords = new System.Collections.Generic.List<string>();
             private bool _nmDone;
+
+            // ---- LED ----
+            private int _ledMatch;
+            private bool _ledFound;
+            private byte[] _ledBuf = new byte[64];
+            private int _ledLen;
+            private bool _ledDone;
+
+
 
             public override bool CanRead => false;
             public override bool CanSeek => false;
@@ -910,12 +1072,108 @@ namespace AM5SMU
                             }
                         }
                     }
-                    if (_agDone && _amDone && _nmDone)
-                        throw new FoundAndStopException("all");
+
+                    // ---- MBEC ----
+                    if (!_mbDone)
+                    {
+                        if (!_mbFound)
+                        {
+                            if (b == PatMbec[_mbMatch])
+                            {
+                                _mbMatch++;
+
+                                if (_mbMatch == PatMbec.Length)
+                                {
+                                    _mbFound = true;
+                                    _mbLen = 0;
+                                    _mbBuf[_mbLen++] = (byte)'M';
+                                    _mbBuf[_mbLen++] = (byte)'B';
+                                    _mbBuf[_mbLen++] = (byte)'E';
+                                    _mbBuf[_mbLen++] = (byte)'C';
+                                }
+                            }
+                            else
+                            {
+                                _mbMatch = (b == PatMbec[0]) ? 1 : 0;
+                            }
+                        }
+                        else
+                        {
+                            if (b >= 0x20 && b <= 0x7E)
+                            {
+                                if (_mbLen < _mbBuf.Length)
+                                {
+                                    _mbBuf[_mbLen++] = b;
+                                }
+                            }
+                            else
+                            {
+                                string text = Encoding.ASCII.GetString(_mbBuf, 0, _mbLen);
+                                string[] parts = text.Split('-');
+
+                                if (parts.Length >= 3)
+                                {
+                                    Result.MbecVersion = parts[1] + "-" + parts[2];
+                                }
+                                _mbDone = true;
+                            }
+                        }
+                    }
+                    // ---- LED ----
+                    if (!_ledDone)
+                    {
+                        if (!_ledFound)
+                        {
+                            if (b == PatLED[_ledMatch])
+                            {
+                                _ledMatch++;
+
+                                if (_ledMatch == PatLED.Length)
+                                {
+                                    _ledFound = true;
+
+                                    _ledLen = 0;
+                                    _ledBuf[_ledLen++] = (byte)'A';
+                                    _ledBuf[_ledLen++] = (byte)'U';
+                                    _ledBuf[_ledLen++] = (byte)'L';
+                                    _ledBuf[_ledLen++] = (byte)'A';
+                                    _ledBuf[_ledLen++] = (byte)'3';
+                                }
+                            }
+                            else
+                            {
+                                _ledMatch = (b == PatLED[0]) ? 1 : 0;
+                            }
+                        }
+                        else
+                        {
+                            if (b >= 0x20 && b <= 0x7E)
+                            {
+                                if (_ledLen < _ledBuf.Length)
+                                {
+                                    _ledBuf[_ledLen++] = b;
+                                }
+                            }
+                            else
+                            {
+                                string text = Encoding.ASCII.GetString(_ledBuf, 0, _ledLen);
+                                string[] parts = text.Split('-');
+
+                                if (parts.Length >= 3)
+                                {
+                                    Result.LedVersion = parts[1] + "-" + parts[2];
+                                }
+
+                                _ledDone = true;
+                            }
+                        }
+                    }
+
+                    if (_agDone && _amDone && _nmDone && _mbDone && _ledDone)
+                            throw new FoundAndStopException("all");
                 }
             }
         }
-
         internal static class AgesaLzmaScanner
         {
             private static readonly byte[] GuidBytes = { 0x93, 0xFD, 0x21, 0x9E, 0x72, 0x9C, 0x15, 0x4C, 0x8C, 0x4B, 0xE7, 0x7F, 0x1D, 0xB2, 0xD7, 0x92 };
@@ -942,6 +1200,8 @@ namespace AM5SMU
             }
             public static CombinedResult? TryFindAgesaAndAmiInLzma(byte[] bios)
             {
+
+
                 if (bios == null || bios.Length < 32) return null;
 
                 int guidAt = IndexOfGuidBMH(bios, GuidBytes);
@@ -958,8 +1218,6 @@ namespace AM5SMU
                     Console.ResetColor();
                     return null;
                 }
-
-                int relOffset = lzmaStart - guidAt;
 
                 if (lzmaStart + 13 > bios.Length) return null;
 
@@ -1006,6 +1264,8 @@ namespace AM5SMU
                             if (!string.IsNullOrEmpty(sink.Result?.Agesa) ||
                                 !string.IsNullOrEmpty(sink.Result?.AmiLastWord1) ||
                                 !string.IsNullOrEmpty(sink.Result?.AmiLastWord2) ||
+                                !string.IsNullOrEmpty(sink.Result?.MbecVersion) ||
+                                !string.IsNullOrEmpty(sink.Result?.LedVersion) ||
                                 (sink.Result?.NameWords != null && sink.Result.NameWords.Length > 0))
                             {
                                 return sink.Result;
@@ -1016,6 +1276,8 @@ namespace AM5SMU
                     {
                     }
                 }
+
+
 
                 return null;
             }
@@ -1046,8 +1308,12 @@ namespace AM5SMU
                 }
                 return -1;
             }
+
+
+
+
+
+
         }
-
-
     }
 }
