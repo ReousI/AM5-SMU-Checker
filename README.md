@@ -23,7 +23,7 @@ The AM5 SMU Checker is a tool to check Bios/UEFI files before intallation.
 
 ---
 
-<img width="682" height="535" alt="AM5 SMU Checker v1 14" src="https://github.com/user-attachments/assets/f7c45323-b6c1-4b6e-81de-3b671cffa854" />
+<img width="684" height="531" alt="smuPic" src="https://github.com/user-attachments/assets/dd517d99-7bf1-4e18-bcc2-e8e48b861bd7" />
 
 ---
 
